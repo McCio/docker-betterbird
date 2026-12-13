@@ -1,7 +1,11 @@
 name: publish
 
-# The Betterbird version is not in the repo: each run resolves the current release from betterbird.eu,
-# builds it, and records it as a GitHub release. The daily run builds only when that release is missing.
+# The Betterbird version is not in the repo: each run resolves the newest release per
+# architecture from betterbird.eu (arm64 archives can carry -p* suffixes and lag behind
+# x86_64), builds each (version, arch, lang) separately, and records each new version as a
+# GitHub release. The daily run builds only when a resolved version is not released yet;
+# the weekly run always rebuilds (base-image updates). "latest" tags are per arch, so the
+# two architectures may track different Betterbird versions.
 on:
   push:
     branches: [master]
@@ -14,6 +18,7 @@ env:
   # one entry per image flavour: Betterbird language pack + session locale (LC_ALL)
   LANGS: '[{"lang": "en-US", "locale": "en_US.UTF-8"}, {"lang": "it", "locale": "it_IT.UTF-8"}]'
   DAILY: '17 5 * * *'
+  DOWNLOADS: 'https://www.betterbird.eu/downloads'
 
 jobs:
   version:
@@ -22,54 +27,96 @@ jobs:
       contents: read
     outputs:
       image: ${{ steps.resolve.outputs.image }}
-      version: ${{ steps.resolve.outputs.version }}
       date: ${{ steps.resolve.outputs.date }}
+      builds: ${{ steps.resolve.outputs.builds }}
+      releases: ${{ steps.resolve.outputs.releases }}
+      pending: ${{ steps.resolve.outputs.pending }}
       langs: ${{ steps.resolve.outputs.langs }}
-      build: ${{ steps.resolve.outputs.build }}
-      released: ${{ steps.resolve.outputs.released }}
     steps:
       - id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          location=$(curl -fsI 'https://www.betterbird.eu/downloads/get.php?os=linux&lang=en-US&version=release' | grep -i '^location:')
-          version=$(sed -n 's|.*/betterbird-\(.*\)\.en-US\.linux-x86_64\.tar\.xz.*|\1|p' <<< "${location}")
-          if [[ ! "${version}" =~ ^[0-9] ]]; then
+          set -euo pipefail
+          # x86_64: the release redirect names the newest version
+          location=$(curl -fsI "${DOWNLOADS}/get.php?os=linux&lang=en-US&version=release" | grep -i '^location:')
+          v_amd64=$(sed -n 's|.*/betterbird-\(.*\)\.en-US\.linux-x86_64\.tar\.xz.*|\1|p' <<< "${location}")
+          if [[ ! "${v_amd64}" =~ ^[0-9] ]]; then
             echo "::error::cannot parse a version from: ${location}"
             exit 1
           fi
-          released=false
-          gh release view "${version}" --repo "${GITHUB_REPOSITORY}" > /dev/null && released=true
-          build=true
-          [[ "${{ github.event.schedule }}" == "${DAILY}" && "${released}" == true ]] && build=false
-          # betterbird.eu publishes the aarch64 archive and the language packs after the x86_64 one: wait for all of them instead of failing the build jobs
-          ready=true
-          curl -fsIL -o /dev/null "https://www.betterbird.eu/downloads/LinuxArchive/betterbird-${version%%.*}-linux-aarch64-built-with-glibc-2_36/betterbird-${version}.en-US.linux-aarch64.tar.xz" || ready=false
-          for lang in $(jq -r '.[].lang | select(. != "en-US")' <<< "${LANGS}"); do
-            curl -fsIL -o /dev/null "https://www.betterbird.eu/downloads/LanguagePacks/${lang}-${version}.xpi" || ready=false
+          major=${v_amd64%%.*}
+          # arm64: archives live in a per-branch directory (listing forbidden) but are linked
+          # on the downloads page; the newest one may carry a -p* suffix and differ from x86_64
+          v_arm64=$(curl -fs "${DOWNLOADS}/" \
+            | grep -oE "LinuxArchive/betterbird-${major}-linux-aarch64-built-with-glibc-2_36/betterbird-[^\"]+\.en-US\.linux-aarch64\.tar\.xz" \
+            | sed -n 's|.*/betterbird-\(.*\)\.en-US\.linux-aarch64\.tar\.xz|\1|p' \
+            | sort -V | tail -1)
+
+          builds='[]'
+          versions='[]'
+          for arch in amd64 arm64; do
+            case "${arch}" in
+              amd64)
+                v="${v_amd64}"; runner=ubuntu-latest; dockerfile=Dockerfile
+                archive="${DOWNLOADS}/LinuxArchive/betterbird-${v}.en-US.linux-x86_64.tar.xz" ;;
+              arm64)
+                v="${v_arm64}"; runner=ubuntu-24.04-arm; dockerfile=Dockerfile.aarch64
+                archive="${DOWNLOADS}/LinuxArchive/betterbird-${major}-linux-aarch64-built-with-glibc-2_36/betterbird-${v}.en-US.linux-aarch64.tar.xz" ;;
+            esac
+            if [[ -z "${v}" ]]; then
+              echo "::warning::no aarch64 archive found for branch ${major}, skipping arm64"
+              continue
+            fi
+            if ! curl -fsIL -o /dev/null "${archive}"; then
+              echo "::warning::${arch} archive missing for ${v}, skipping ${arch}"
+              continue
+            fi
+            versions=$(jq -c --arg v "${v}" '. + [$v] | unique' <<< "${versions}")
+            for lang in $(jq -r '.[].lang' <<< "${LANGS}"); do
+              locale=$(jq -r --arg l "${lang}" '.[] | select(.lang == $l) | .locale' <<< "${LANGS}")
+              if [[ "${lang}" != "en-US" ]] && ! curl -fsIL -o /dev/null "${DOWNLOADS}/LanguagePacks/${lang}-${v}.xpi"; then
+                echo "::warning::language pack ${lang} missing for ${v}, skipping ${arch}/${lang}"
+                continue
+              fi
+              suffix=$([[ "${lang}" == "en-US" ]] || echo "-${lang}")
+              builds=$(jq -c --arg v "${v}" --arg arch "${arch}" --arg runner "${runner}" \
+                --arg dockerfile "${dockerfile}" --arg lang "${lang}" --arg locale "${locale}" --arg suffix "${suffix}" \
+                '. + [{version: $v, arch: $arch, runner: $runner, dockerfile: $dockerfile, lang: $lang, locale: $locale, suffix: $suffix}]' <<< "${builds}")
+            done
           done
-          [[ "${ready}" == false ]] && build=false
-          echo "Betterbird ${version}, released: ${released}, all artefacts published: ${ready}, build: ${build}" >> "$GITHUB_STEP_SUMMARY"
+
+          # daily run: nothing to do when every resolved version is already released
+          releases='[]'
+          pending='[]'
+          for v in $(jq -r '.[]' <<< "${versions}"); do
+            released=false
+            gh release view "${v}" --repo "${GITHUB_REPOSITORY}" > /dev/null && released=true
+            releases=$(jq -c --arg v "${v}" --argjson r "${released}" '. + [{version: $v, released: $r}]' <<< "${releases}")
+            [[ "${released}" == false ]] && pending=$(jq -c --arg v "${v}" '. + [$v]' <<< "${pending}")
+          done
+          if [[ "${{ github.event.schedule }}" == "${DAILY}" ]] && jq -e 'all(.released)' <<< "${releases}" > /dev/null; then
+            echo "all resolved versions already released, nothing to build"
+            builds='[]'
+          fi
+          echo "builds: $(jq -c 'map({version, arch, lang})' <<< "${builds}")" >> "$GITHUB_STEP_SUMMARY"
           {
-            # registry names must be lowercase, expressions have no lower()
             echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/betterbird"
-            echo "version=${version}"
             echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "builds=${builds}"
+            echo "releases=${releases}"
+            echo "pending=${pending}"
             echo "langs=${LANGS}"
-            echo "build=${build}"
-            echo "released=${released}"
           } >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
-    if: needs.version.outputs.build == 'true'
+    if: needs.version.outputs.builds != '[]'
     strategy:
+      fail-fast: false
       matrix:
-        lang: ${{ fromJSON(needs.version.outputs.langs) }}
-        arch:
-          - {name: amd64, runner: ubuntu-latest, dockerfile: Dockerfile}
-          - {name: arm64, runner: ubuntu-24.04-arm, dockerfile: Dockerfile.aarch64}
-    runs-on: ${{ matrix.arch.runner }}
+        include: ${{ fromJSON(needs.version.outputs.builds) }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -80,22 +127,21 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: tag
-        run: echo "suffix=$([ "${{ matrix.lang.lang }}" = "en-US" ] || echo "-${{ matrix.lang.lang }}")" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.arch.dockerfile }}
+          file: ${{ matrix.dockerfile }}
           build-args: |
-            BETTERBIRD_VERSION=${{ needs.version.outputs.version }}
-            BETTERBIRD_LANG=${{ matrix.lang.lang }}
-            BETTERBIRD_LOCALE=${{ matrix.lang.locale }}
+            BETTERBIRD_VERSION=${{ matrix.version }}
+            BETTERBIRD_LANG=${{ matrix.lang }}
+            BETTERBIRD_LOCALE=${{ matrix.locale }}
             BUILD_DATE=${{ needs.version.outputs.date }}
           push: true
-          tags: ${{ needs.version.outputs.image }}:${{ needs.version.outputs.version }}${{ steps.tag.outputs.suffix }}-${{ matrix.arch.name }}
+          tags: ${{ needs.version.outputs.image }}:${{ matrix.version }}${{ matrix.suffix }}-${{ matrix.arch }}
 
   manifest:
     needs: [version, build]
+    if: needs.version.outputs.builds != '[]'
     strategy:
       matrix:
         lang: ${{ fromJSON(needs.version.outputs.langs) }}
@@ -111,18 +157,39 @@ jobs:
       - name: Multi-arch tags
         env:
           IMAGE: ${{ needs.version.outputs.image }}
-          VERSION: ${{ needs.version.outputs.version }}
+          BUILDS: ${{ needs.version.outputs.builds }}
         run: |
-          suffix=$([ "${{ matrix.lang.lang }}" = "en-US" ] || echo "-${{ matrix.lang.lang }}")
-          docker buildx imagetools create \
-            -t "${IMAGE}:${VERSION}${suffix}" \
-            -t "${IMAGE}:latest${suffix}" \
-            "${IMAGE}:${VERSION}${suffix}-amd64" \
-            "${IMAGE}:${VERSION}${suffix}-arm64"
+          set -euo pipefail
+          lang=${{ matrix.lang.lang }}
+          suffix=$([[ "${lang}" == "en-US" ]] || echo "-${lang}")
+          entries=$(jq -c --arg l "${lang}" 'map(select(.lang == $l))' <<< "${BUILDS}")
+          # per-arch latest always points at that arch's own newest built version
+          latest_src='[]'
+          for arch in amd64 arm64; do
+            v=$(jq -r --arg a "${arch}" '.[] | select(.arch == $a) | .version' <<< "${entries}" | head -1)
+            [[ -z "${v}" ]] && continue
+            docker buildx imagetools create -t "${IMAGE}:latest${suffix}-${arch}" "${IMAGE}:${v}${suffix}-${arch}"
+            latest_src=$(jq -c --arg t "${IMAGE}:latest${suffix}-${arch}" '. + [$t]' <<< "${latest_src}")
+          done
+          docker buildx imagetools create -t "${IMAGE}:latest${suffix}" $(jq -r '.[]' <<< "${latest_src}")
+          # one version tag per distinct built version, over whichever arches built it
+          # (the arches may have resolved different upstream versions)
+          for v in $(jq -r '.[].version' <<< "${entries}" | sort -u); do
+            srcs=()
+            for arch in amd64 arm64; do
+              if jq -e --arg v "${v}" --arg a "${arch}" '.[] | select(.version == $v and .arch == $a)' <<< "${entries}" > /dev/null; then
+                srcs+=("${IMAGE}:${v}${suffix}-${arch}")
+              fi
+            done
+            docker buildx imagetools create -t "${IMAGE}:${v}${suffix}" "${srcs[@]}"
+          done
 
   release:
     needs: [version, manifest]
-    if: needs.version.outputs.released == 'false'
+    strategy:
+      matrix:
+        version: ${{ fromJSON(needs.version.outputs.pending) }}
+    if: needs.version.outputs.pending != '[]'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -130,9 +197,11 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.version.outputs.image }}
-          VERSION: ${{ needs.version.outputs.version }}
+          BUILDS: ${{ needs.version.outputs.builds }}
         run: |
-          langs=$(jq -r 'map(.lang) | join(", ")' <<< "${LANGS}")
-          gh release create "${VERSION}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
-            --title "Betterbird ${VERSION}" \
-            --notes "Images: \`${IMAGE}:${VERSION}\`, \`${IMAGE}:${VERSION}-<lang>\` for ${langs}."
+          v=${{ matrix.version }}
+          echo "creating release for ${v}"
+          langs=$(jq -r --arg v "${v}" '[.[] | select(.version == $v) | .lang] | unique | join(", ")' <<< "${BUILDS}")
+          gh release create "${v}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "Betterbird ${v}" \
+            --notes "Images: \`${IMAGE}:${v}\`, \`${IMAGE}:${v}-<lang>\` for ${langs}."
