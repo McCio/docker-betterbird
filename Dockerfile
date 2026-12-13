@@ -44,7 +44,8 @@ RUN \
   fi && \
   mkdir -p /opt/betterbird/defaults/pref && \
   echo "pref(\"intl.locale.requested\", \"${BETTERBIRD_LANG}\");" > /opt/betterbird/defaults/pref/locale.js && \
-  ln -s /opt/betterbird/betterbird /usr/bin/betterbird && \
+  printf '#!/bin/sh\nPATH=/usr/bin:$PATH exec /opt/betterbird/betterbird "$@"\n' > /usr/bin/betterbird && \
+  chmod +x /usr/bin/betterbird && \
   echo "**** add icon ****" && \
   cp /opt/betterbird/chrome/icons/default/default128.png /usr/share/selkies/www/icon.png && \
   echo "**** cleanup ****" && \

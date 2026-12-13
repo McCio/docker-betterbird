@@ -109,6 +109,10 @@ To launch the session in a different language, set the `LC_ALL` environment vari
 
 The Betterbird profile lives in `/config/.config/thunderbird/` (with its `profiles.ini`). To bring an existing Thunderbird or Betterbird profile, stop the container and copy the profile folder there as is. It must come from the same or an older version.
 
+### Launcher and image sandbox
+
+`/usr/bin/betterbird` is a small wrapper that puts `/usr/bin` first on `PATH` before starting Betterbird. The base image ships a proot-based `bwrap` in `/config/.local/bin`, and glycin (GTK's image loader) picks it up from `PATH`. proot cannot run in most containers, so the first SVG icon load aborts GTK and Betterbird exits a few seconds after start, leaving a black stream. With the real `bwrap` first, glycin sees that it cannot sandbox and loads images unsandboxed, or sandboxed where user namespaces work.
+
 ### Beyond Running the App
 
 This image inherits every capability of the Selkies platform, all documented in depth on the docs site:
